@@ -22,6 +22,8 @@ public final class NanoFlagsClient: @unchecked Sendable {
     let storage: BundleStorage?
     let net: NetworkTransport
     let keyRing: KeyRing?
+    /// Key endorsement (docs/design/key-endorsement.md): the roots and the revocations seen. Checking is on when it has roots.
+    let endorsement: EndorsementState
     let verifyRequire: Bool
     let official: Bool
     let keyValid: Bool
@@ -52,6 +54,13 @@ public final class NanoFlagsClient: @unchecked Sendable {
     var streamTriggered = false
     var pinnedEnvironment: String?
     var liveRevision = 0
+    /// Rollback protection (with verification): the newest revision adopted after its signature was verified, from the
+    /// network, a push or the store. Any later bundle with a lower revision is refused, signed or not. Only verified
+    /// revisions count, so an unverified source (bootstrap, an unsigned answer) never blocks updates. One client serves
+    /// one SDK key, i.e. one environment; verified bundles of another environment are refused already (environment pin).
+    var newestVerified: NewestVerified?
+    /// Counts adoptions of verified revisions: an answer requested at sequence n is "older news" if a later one was adopted.
+    var verifiedSeq = 0
     var environmentDeleted = false
     var liveUnsupported = false
     var liveOpen = false
@@ -82,6 +91,23 @@ public final class NanoFlagsClient: @unchecked Sendable {
     /// A healthy socket is replaced after about this long, so the edge validates the key again (it drops
     /// sockets older than 2 h).
     static let liveRotate: TimeInterval = 50 * 60
+    /// Rollback check: right after a revision arrived over the live socket, the HTTP path may still answer the previous one
+    /// for a moment, and vice versa. Within this window an older answer from the other transport is refused silently;
+    /// outside it (or on the same transport) it is refused and reported (`rollback`).
+    static let rollbackGrace: TimeInterval = 120
+
+    /// `https://EDGE.nanoflags.io:443/`, a trailing dot or trailing slashes are the official edge; anything else (another
+    /// host, another scheme, a path, user info, a query) is left as given (minus trailing slashes).
+    static func normalizedBaseURL(_ url: URL) -> String {
+        var base = url.absoluteString
+        while base.hasSuffix("/") { base.removeLast() }
+        guard let c = URLComponents(string: base), c.scheme?.lowercased() == "https", (c.user ?? "").isEmpty, (c.password ?? "").isEmpty,
+              c.query == nil, c.fragment == nil, c.path.isEmpty || c.path == "/", c.port == nil || c.port == 443,
+              var host = c.host?.lowercased()
+        else { return base }
+        if host.hasSuffix(".") { host.removeLast() }
+        return host == NanoFlags.officialEdgeURL.host ? NanoFlags.officialEdgeURL.absoluteString : base
+    }
 
     convenience init(key: String, options: NanoFlagsOptions) {
         let transport = URLSessionTransport(configuration: nil, requestTimeout: options.requestTimeout)
@@ -91,8 +117,7 @@ public final class NanoFlagsClient: @unchecked Sendable {
     init(key: String, options: NanoFlagsOptions, network: NetworkTransport, startPlatformObservers: Bool) {
         sdkKey = key
         self.options = options
-        var base = options.baseURL.absoluteString
-        while base.hasSuffix("/") { base.removeLast() }
+        let base = NanoFlagsClient.normalizedBaseURL(options.baseURL)
         baseURL = base
         service = options.service ?? Bundle.main.bundleIdentifier ?? "unknown"
         let version = (options.serviceVersion ?? (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String))?
@@ -110,6 +135,17 @@ public final class NanoFlagsClient: @unchecked Sendable {
         context = options.context
         contextJS = options.context.engineValue()
 
+        let isOfficialEdge = base == NanoFlags.officialEdgeURL.absoluteString
+        // Roots: `verify.endorsementRoots`, else the roots embedded in this SDK for the official edge, else none (= the
+        // earlier behaviour: fetched keys are trusted; also the case while the SDK embeds no roots).
+        let endorsementRoots: [RootKey]
+        if case .enabled(let o) = options.verify, let given = o.endorsementRoots {
+            endorsementRoots = given
+        } else {
+            endorsementRoots = isOfficialEdge ? NanoFlags.rootPublicKeys : []
+        }
+        let endorsement = EndorsementState(roots: endorsementRoots)
+        self.endorsement = endorsement
         var ring: KeyRing?
         var require = false
         var badKeys = false
@@ -121,7 +157,7 @@ public final class NanoFlagsClient: @unchecked Sendable {
             break
         case .automatic:
             if base == NanoFlags.officialEdgeURL.absoluteString {
-                ring = KeyRing(base: importKeys(NanoFlags.officialSigningKeys), require: true, refetch: true, fetchKeys: fetcher)
+                ring = KeyRing(base: importKeys(NanoFlags.officialSigningKeys), require: true, refetch: true, endorsement: endorsement, fetchKeys: fetcher)
                 require = true
             }
         case .enabled(let o):
@@ -129,11 +165,11 @@ public final class NanoFlagsClient: @unchecked Sendable {
             require = o.require ?? isOfficial
             if let keys = o.publicKeys {
                 badKeys = keys.contains { !$0.isPublicEd25519 }
-                ring = KeyRing(base: importKeys(keys), require: require, refetch: o.fetchKeys, fetchKeys: fetcher)
+                ring = KeyRing(base: importKeys(keys), require: require, refetch: o.fetchKeys, endorsement: endorsement, fetchKeys: fetcher)
             } else if isOfficial && !o.fetchKeys {
-                ring = KeyRing(base: importKeys(NanoFlags.officialSigningKeys), require: require, refetch: true, fetchKeys: fetcher)
+                ring = KeyRing(base: importKeys(NanoFlags.officialSigningKeys), require: require, refetch: true, endorsement: endorsement, fetchKeys: fetcher)
             } else {
-                ring = KeyRing(base: isOfficial ? importKeys(NanoFlags.officialSigningKeys) : [], require: require, refetch: true, fetchKeys: fetcher)
+                ring = KeyRing(base: isOfficial ? importKeys(NanoFlags.officialSigningKeys) : [], require: require, refetch: true, endorsement: endorsement, fetchKeys: fetcher)
             }
         }
         keyRing = ring

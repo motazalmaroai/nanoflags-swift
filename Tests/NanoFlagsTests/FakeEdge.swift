@@ -30,6 +30,8 @@ final class FakeEdge: NetworkTransport, @unchecked Sendable {
     var refuseWebSocket = false
     var extraKeys: [(String, Curve25519.Signing.PublicKey)] = []
     var keysServed: [SigningKey]?
+    /// What `/v1/keys` serves instead of the plain `keys` list (endorsements, revocation: see KeyEndorsementTests).
+    var keysBody: Data?
     /// `X-NanoFlags-Shadow` on `/v1/bundle` answers (200 and 304).
     var shadowHeader: String?
     /// The `/v1/shadow` answer; 404 when nil.
@@ -60,6 +62,21 @@ final class FakeEdge: NetworkTransport, @unchecked Sendable {
         for s in sockets where !s.isClosed { s.push(msg) }
         for c in streams { c.yield(.bytes(Data("event: revision\ndata: {\"revision\":\(rev),\"checksum\":\"\(ck)\"}\n\n".utf8))) }
         return rev
+    }
+
+    /// Serves `flags` as `revision` (any revision, also an older one) without pushing it to sockets and streams.
+    func serve(revision n: Int, flags: String, segments: String = "{}") {
+        locked {
+            revision = n
+            bundleText = "{\"schema\":1,\"engine\":1,\"project\":\"p\",\"environment\":\"e\",\"revision\":\(n),\"flags\":\(flags),\"segments\":\(segments)}"
+            checksum = String(format: "%032x", n)
+        }
+    }
+
+    /// Sends the revision being served as a `hello` on every open socket (a push the client has to judge by itself).
+    func pushHello() {
+        let (msg, sockets) = locked { (liveMessage("hello"), self.sockets) }
+        for s in sockets where !s.isClosed { s.push(msg) }
     }
 
     func signature(for text: String) -> String {
@@ -95,6 +112,7 @@ final class FakeEdge: NetworkTransport, @unchecked Sendable {
         if offline { throw URLError(.notConnectedToInternet) }
         switch path {
         case "/v1/keys":
+            if let raw = locked({ keysBody }) { return HTTPResponse(status: 200, headers: ["content-type": "application/json"], body: raw) }
             let keys = locked { keysServed ?? [publicJWK] }
             let body = try JSONEncoder().encode(["keys": keys])
             return HTTPResponse(status: 200, headers: ["content-type": "application/json"], body: body)

@@ -169,13 +169,17 @@ extension NanoFlagsClient {
         // Revision 0 / no bundle: nothing is published yet.
         guard case .number(let r) = m.field("revision"), r == r.rounded(), r >= 1, r < 9e15, case .string(let text) = m.field("bundle") else { return }
         let revision = Int(r)
-        if let cur = locked({ snapshot }), revision < cur.revision { return } // never backwards
+        let receivedAt = locked { verifiedSeq }
+        // Never backwards. An older push than a verified revision is checked first, so that a genuine (signed) replay is
+        // reported as a rollback; anything else older is dropped silently.
+        let older = locked { snapshot.map { revision < $0.revision } ?? false }
+        if older && !(keyRing != nil && locked({ newestVerified }).map { revision < $0.revision } == true) { return }
         let pushedChecksum = m.field("checksum").stringValue
         let bundleText = Data(text.utf8)
         var info: SignatureInfo?
         if let ring = keyRing {
             func reject(_ why: String) async {
-                emitError(NanoFlagsError(.signature, "Pushed bundle r\(revision) was rejected: \(why) The configuration in use is unchanged."))
+                updateRejected(NanoFlagsError(.signature, "Pushed bundle r\(revision) was rejected: \(why) The configuration in use is unchanged."))
                 // Whatever sent this, the regular (verified) request path says what is really current.
                 Task { await self.sync() }
             }
@@ -189,8 +193,15 @@ extension NanoFlagsClient {
             guard verifyBundleText(keys: keys, info: i, bundleText: bundleText) else { return await reject("its signature does not verify.") }
             info = i
         }
+        if older {
+            if let err = rollbackError(revision: revision, requestedAtSeq: receivedAt, source: .live) {
+                updateRejected(err)
+                Task { await self.sync() } // the regular request path says what is really current (and confirms ready again)
+            }
+            return
+        }
         guard let parsed = try? JSValue.parse(bundleText), isBundle(parsed), bundleRevision(parsed) == revision else {
-            return emitError(NanoFlagsError(.invalidBundle, "The edge pushed an invalid bundle; it was ignored."))
+            return updateRejected(NanoFlagsError(.invalidBundle, "The edge pushed an invalid bundle; it was ignored."))
         }
         guard Engine.supportsEngine(parsed.field("engine")) else { return emitError(engineError(parsed)) }
         let current: Snapshot? = locked { failures = 0; return snapshot }
@@ -206,6 +217,7 @@ extension NanoFlagsClient {
             if let info { pinnedEnvironment = info.environmentId }
             liveRevision = revision
         }
+        if let info { noteVerified(info, .live) }
         var latency: Double?
         if case .number(let committedAt) = m.field("committedAt"), committedAt.isFinite {
             latency = Date().timeIntervalSince1970 * 1000 - committedAt

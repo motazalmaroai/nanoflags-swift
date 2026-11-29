@@ -239,6 +239,9 @@ public struct NanoFlagsError: Error, Sendable, CustomStringConvertible {
     public enum Code: String, Sendable {
         case network, unauthorized, http, invalidBundle = "invalid_bundle", storage, config, signature, engine
         case environmentDeleted = "environment_deleted"
+        /// A validly signed configuration was refused because its revision is older than one this client already
+        /// verified for the environment (a replayed or stale response). The configuration in use stays.
+        case rollback
         /// A shadow bundle (the draft of a change waiting for approval) was ignored. Nothing changes for the app.
         case shadow
     }

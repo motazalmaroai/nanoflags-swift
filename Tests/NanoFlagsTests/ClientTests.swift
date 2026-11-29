@@ -70,6 +70,7 @@ final class ClientTests: XCTestCase {
         await c.refresh()
         XCTAssertEqual(c.revision, 1, "a bundle whose signature does not verify must not replace the one in use")
         XCTAssertEqual(errors.items.last?.code, .signature)
+        XCTAssertEqual(c.status, .stale, "the client knows a newer revision exists that it cannot use")
 
         edge.tamper = false
         edge.signed = false

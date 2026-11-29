@@ -25,6 +25,20 @@ func engineError(_ b: JSValue) -> NanoFlagsError {
     NanoFlagsError(.engine, "Bundle r\(b.field("revision").jsString) needs evaluation engine \(b.field("engine").json ?? "undefined"); this SDK supports up to \(Engine.version). Update the NanoFlags package. The configuration in use is unchanged.")
 }
 
+enum VerifiedSource { case live, http, store }
+
+struct NewestVerified {
+    let revision: Int
+    let environmentId: String
+    let seq: Int
+    let at: Date
+    let source: VerifiedSource
+}
+
+/// The edge's own "not signed yet" marker (the publisher is still signing the new revision, typically well under a minute):
+/// an error only, status unchanged.
+struct UnsignedAnswer: Error { let error: NanoFlagsError }
+
 func sleep(seconds: TimeInterval) async throws {
     try await Task.sleep(nanoseconds: UInt64(max(0, seconds) * 1_000_000_000))
 }
@@ -45,11 +59,46 @@ extension NanoFlagsClient {
         // Public endpoint: the SDK key is deliberately not sent.
         let res = try await net.send(request("/v1/keys", authorized: false))
         guard res.status == 200 else { throw NanoFlagsError(.signature, "Signing keys request failed with HTTP \(res.status).", httpStatus: res.status) }
+        if endorsement.endorsing {
+            // Nothing in `keys` is trusted on its own: only (kid, public key) pairs a root has endorsed, and only until revoked.
+            let parsed = try? JSValue.parse(res.body)
+            if let revocation = parsed?.field("revocation"), endorsement.note(revocation) { persist() }
+            let trusted = endorsedKeys(parsed?.field("endorsements").arrayValue ?? [], roots: endorsement.roots)
+            if trusted.isEmpty { throw NanoFlagsError(.signature, "The edge returned no endorsed signing keys.") }
+            return trusted
+        }
         struct Body: Decodable { let keys: [SigningKey]? }
         let body = try? JSONDecoder().decode(Body.self, from: res.body)
         let keys = importKeys(body?.keys ?? [])
         if keys.isEmpty { throw NanoFlagsError(.signature, "The edge returned no usable signing keys.") }
         return keys
+    }
+
+    // MARK: - Rollback protection
+
+    func noteVerified(_ info: SignatureInfo, _ source: VerifiedSource) {
+        locked {
+            verifiedSeq += 1
+            if newestVerified == nil || info.revision >= newestVerified!.revision {
+                newestVerified = NewestVerified(revision: info.revision, environmentId: info.environmentId, seq: verifiedSeq, at: Date(), source: source)
+            }
+        }
+    }
+
+    /// `revision` is older than the newest verified one: returns the `rollback` error to report, or nil when the older
+    /// answer is explained by ordering (the newer one was accepted after this answer was requested, or arrived a moment ago
+    /// over the other transport). Either way the caller does not adopt it.
+    func rollbackError(revision: Int, requestedAtSeq: Int, source: VerifiedSource) -> NanoFlagsError? {
+        guard let n = locked({ newestVerified }), revision < n.revision else { return nil }
+        if n.source != .store && (n.seq > requestedAtSeq || (n.source != source && Date().timeIntervalSince(n.at) < NanoFlagsClient.rollbackGrace)) { return nil }
+        return NanoFlagsError(.rollback, "Bundle r\(revision) was rejected: it is older than r\(n.revision), which this client already verified for this environment (a replayed or stale response; restoring an old revision in NanoFlags publishes a new, higher one). The configuration in use is unchanged.")
+    }
+
+    /// An update was refused (verification, rollback, invalid push): the configuration in use stays, but the client now
+    /// knows it is not on the current revision, so a loaded client turns stale until the edge confirms one.
+    func updateRejected(_ e: NanoFlagsError) {
+        if locked({ snapshot != nil }) { setStatus(.stale) }
+        emitError(e)
     }
 
     // MARK: - Adopting a configuration
@@ -97,6 +146,8 @@ extension NanoFlagsClient {
         let raw = snap.raw.map { String(decoding: $0, as: UTF8.self) } ?? (snap.value.json ?? "null")
         b.set("raw", .string(raw))
         if let sig = snap.sig { b.set("sig", sig.toJS()) }
+        // The newest verified key revocation (endorsement checking on), verified again when restored.
+        if let revocation = endorsement.persistedDoc { b.set("revocation", revocation) }
         let text = JSValue.object(b.build()).json ?? "{}"
         do { try storage.save(Data(text.utf8), id: storageID) } catch {
             emitError(NanoFlagsError(.storage, "Could not persist the configuration: \(error)"))
@@ -105,6 +156,11 @@ extension NanoFlagsClient {
 
     func restore() async {
         guard let storage, let data = storage.load(id: storageID) else { return }
+        // The revocation sequence floor comes back before anything is verified with it (verified again against the roots: a
+        // tampered store cannot lower it, only delete it, like the rollback floor).
+        if endorsement.endorsing, let q = try? JSValue.parse(data), q.field("v").numberValue == 1, q.field("id").isString(storageID) {
+            endorsement.note(q.field("revocation"))
+        }
         guard let p = try? JSValue.parse(data), p.field("v").numberValue == 1, p.field("id").isString(storageID),
               case .string(let raw) = p.field("raw"), let bundle = try? JSValue.parse(raw), isBundle(bundle)
         else {
@@ -132,6 +188,8 @@ extension NanoFlagsClient {
         if isClosed { return }
         if let cur = locked({ snapshot }), cur.revision >= revision { return }
         locked { if let sig, pinnedEnvironment == nil { pinnedEnvironment = sig.environmentId } }
+        // The stored copy is the newest this client verified before the restart: an older answer must not replace it.
+        if let sig { noteVerified(sig, .store) }
         // Usable, but not known to be current: stale until the edge confirms it.
         adopt(Snapshot(value: bundle, revision: revision, raw: rawData, sig: sig, etag: p.field("etag").stringValue,
                        checksum: p.field("checksum").stringValue),
@@ -156,11 +214,11 @@ extension NanoFlagsClient {
     }
 
     func syncOnce() async {
-        let (etag, transport): (String?, NanoFlagsTransport) = locked {
+        let (etag, transport, requestedAt): (String?, NanoFlagsTransport, Int) = locked {
             lastSyncAt = Date()
             let t: NanoFlagsTransport = streamTriggered ? .stream : .poll
             streamTriggered = false
-            return (snapshot?.etag, t)
+            return (snapshot?.etag, t, verifiedSeq)
         }
         do {
             var req = request("/v1/bundle")
@@ -184,6 +242,13 @@ extension NanoFlagsClient {
             }
             let (bundle, raw, sig) = try await checkSignature(res, body)
             if isClosed { return }
+            // Rollback / replay: never adopt a revision older than one already verified (signed or not, fetched or polled).
+            // (`boot()` reads the stored copy before the first request, so a restart cannot be rolled back either.)
+            if keyRing != nil && !servedStale, let newest = locked({ newestVerified }), bundleRevision(bundle) < newest.revision {
+                if let err = rollbackError(revision: bundleRevision(bundle), requestedAtSeq: requestedAt, source: .http) { throw err }
+                locked { failures = 0 }
+                return
+            }
             guard Engine.supportsEngine(bundle.field("engine")) else { throw engineError(bundle) }
             let revision = bundleRevision(bundle)
             let skip: Bool = locked {
@@ -200,19 +265,29 @@ extension NanoFlagsClient {
                 if servedStale { setStatus(.stale) }
                 return
             }
+            if let sig { noteVerified(sig, .http) }
             adopt(Snapshot(value: bundle, revision: revision, raw: raw, sig: sig, etag: res.header("etag"), checksum: body.field("checksum").stringValue),
                   status: servedStale ? .stale : .ready, source: .network, transport: transport, latencyMs: nil)
             persist()
         } catch {
             if isClosed { return }
-            let e = error as? NanoFlagsError ?? NanoFlagsError(.network, "Could not reach the NanoFlags edge: \(error.localizedDescription)")
+            var unsigned = false
+            var failure: Error = error
+            if let u = error as? UnsignedAnswer {
+                unsigned = true
+                failure = u.error
+            }
+            let e = failure as? NanoFlagsError ?? NanoFlagsError(.network, "Could not reach the NanoFlags edge: \(failure.localizedDescription)")
             // A bundle for a newer engine: nothing to retry quickly.
             if e.code == .engine { return emitError(e) }
             let hasBundle = locked { failures += 1; return snapshot != nil }
             // Catch up quickly (1 s, 2 s, 4 s … capped at the poll interval), whatever triggered this request.
             schedulePoll()
-            // A rejected update changes nothing: same bundle, same status. Polling retries with backoff.
-            if e.code == .signature { return emitError(e) }
+            // The edge's own "not signed yet" marker: an error only, status unchanged. Polling retries with backoff.
+            if unsigned { return emitError(e) }
+            // A rejected update keeps the bundle in use, which is now known not to be current: stale until the edge confirms
+            // a configuration again. Polling retries with backoff.
+            if e.code == .signature || e.code == .rollback { return updateRejected(e) }
             // A rejected key must not keep a socket.
             if e.code == .unauthorized { locked { liveConn }?.close() }
             if hasBundle { setStatus(.stale) }
@@ -230,7 +305,7 @@ extension NanoFlagsClient {
             NanoFlagsError(.signature, "Bundle r\(revisionInBundle) was rejected: \(why) The configuration in use is unchanged.")
         }
         if res.header("x-nanoflags-signed") != "true" {
-            if verifyRequire { throw reject("it is not signed (the edge is still distributing it) and unsigned bundles are refused; fetching again shortly.") }
+            if verifyRequire { throw UnsignedAnswer(error: reject("it is not signed (the edge is still distributing it) and unsigned bundles are refused; fetching again shortly.")) }
             return (bundle, rawText, nil)
         }
         guard let signature = res.header("x-nanoflags-signature"), let environmentId = res.header("x-nanoflags-environment-id"),

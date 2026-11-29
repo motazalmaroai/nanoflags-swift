@@ -368,9 +368,10 @@ extension NanoFlagsClient {
         }
         guard start else { return }
         Task {
-            await self.fetchShadow(sessionId: want.sessionId, checksum: want.checksum)
+            let skipped = await self.fetchShadow(sessionId: want.sessionId, checksum: want.checksum)
             self.locked {
-                if let f = self.shadowFetch, f.id == id { self.shadowFetch = (id, Date(), false) }
+                // Skipped (no verified live configuration yet): not an attempt, so the next announcement retries at once.
+                if let f = self.shadowFetch, f.id == id { self.shadowFetch = skipped ? nil : (id, Date(), false) }
             }
         }
     }
@@ -382,7 +383,7 @@ extension NanoFlagsClient {
             if let r = shadowKeyRing { return r }
             let box = WeakClient()
             box.client = self
-            let r = KeyRing(base: [], require: false, refetch: true, fetchKeys: {
+            let r = KeyRing(base: [], require: false, refetch: true, endorsement: endorsement, fetchKeys: {
                 guard let c = box.client else { throw CancellationError() }
                 return try await c.fetchSigningKeys()
             })
@@ -397,57 +398,60 @@ extension NanoFlagsClient {
         let deadline = Date().addingTimeInterval(timeout)
         while true {
             if let p = locked({ pinnedEnvironment }) { return p }
-            if isClosed || Date() >= deadline { return nil }
+            if isClosed || Task.isCancelled || Date() >= deadline { return nil }
             try? await Task.sleep(nanoseconds: 20_000_000)
         }
     }
 
     /// Loads and verifies a shadow bundle. Only a bundle signed for this session, with a matching marker inside, is used.
-    func fetchShadow(sessionId: String, checksum: String) async {
+    /// Returns `true` when the shadow bundle was skipped because no live configuration has been verified yet.
+    @discardableResult
+    func fetchShadow(sessionId: String, checksum: String) async -> Bool {
         func reject(_ why: String) {
             emitError(NanoFlagsError(.shadow, "The shadow bundle of session \(sessionId) was ignored: \(why) Nothing changes for the app (shadow bundles are never applied)."))
         }
         var req = request("/v1/shadow")
         req.setValue("no-store", forHTTPHeaderField: "Cache-Control")
         req.cachePolicy = .reloadIgnoringLocalCacheData
-        guard let res = try? await net.send(req) else { return }
-        if isClosed { return }
-        if res.status == 404 { return dropShadow() }
-        guard (200..<300).contains(res.status), let body = try? JSValue.parse(res.body) else { return }
+        guard let res = try? await net.send(req) else { return false }
+        if isClosed { return false }
+        if res.status == 404 { dropShadow(); return false }
+        guard (200..<300).contains(res.status), let body = try? JSValue.parse(res.body) else { return false }
         // Already replaced by a newer session: the next bundle answer announces that one.
-        guard body.field("sessionId").isString(sessionId), body.field("checksum").isString(checksum) else { return }
+        guard body.field("sessionId").isString(sessionId), body.field("checksum").isString(checksum) else { return false }
         guard let raw = rawMember(res.body, "bundle"), let signature = res.header("x-nanoflags-signature"),
               let environmentId = res.header("x-nanoflags-environment-id"), !signature.isEmpty, !environmentId.isEmpty
-        else { return reject("it is not signed.") }
+        else { reject("it is not signed."); return false }
         // The shadow bundle must be signed for the environment of the verified live configuration. The announcement
         // arrives with a /v1/bundle answer whose own verification (which pins the environment) may still be running:
         // wait for it instead of skipping the check. Without verification nothing is ever pinned.
         let pinned: String?
         if keyRing != nil {
-            guard let p = await awaitPinnedEnvironment() else { return } // not verified yet: the next announcement retries
+            guard let p = await awaitPinnedEnvironment() else { return true } // not verified yet: the next announcement retries
             pinned = p
         } else {
             pinned = locked({ pinnedEnvironment })
         }
-        if isClosed { return }
-        if let pinned, pinned != environmentId { return reject("it was signed for a different environment.") }
+        if isClosed { return false }
+        if let pinned, pinned != environmentId { reject("it was signed for a different environment."); return false }
         let kid = res.header("x-nanoflags-key-id")
         let keys = (try? await shadowKeys(for: kid)) ?? []
-        if isClosed { return }
+        if isClosed { return false }
         guard verifyShadowText(keys: keys, signature: signature, kid: kid, environmentId: environmentId, sessionId: sessionId, checksum: checksum, bundleText: raw) else {
-            return reject("its signature does not verify.")
+            reject("its signature does not verify."); return false
         }
-        guard let parsed = try? JSValue.parse(raw), ShadowWire.isShadowBundle(parsed) else { return reject("it is not a shadow bundle.") }
+        guard let parsed = try? JSValue.parse(raw), ShadowWire.isShadowBundle(parsed) else { reject("it is not a shadow bundle."); return false }
         let m = parsed.field("shadow")
         guard m.field("sessionId").isString(sessionId), m.field("checksum").isString(checksum), m.field("environmentId").isString(environmentId) else {
-            return reject("its shadow marker does not match.")
+            reject("its shadow marker does not match."); return false
         }
-        guard Engine.supportsEngine(parsed.field("engine")) else { return }
+        guard Engine.supportsEngine(parsed.field("engine")) else { return false }
         sendPendingShadow()
         locked {
             shadowState = ShadowState(bundle: parsed, sessionId: sessionId, checksum: checksum)
             shadowCounters = ShadowCounters(sessionId: sessionId, checksum: checksum)
         }
+        return false
     }
 
     /// After a live evaluation: for a sample of the flags the draft changes, evaluate the draft too and count.

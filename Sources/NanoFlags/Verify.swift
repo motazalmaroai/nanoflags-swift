@@ -36,6 +36,20 @@ extension NanoFlags {
     public static let officialSigningKeys: [SigningKey] = [
         SigningKey(x: "wQu1EsaE-yTjqpUbibGyBrajy3IiRb7LyaiqeYRxG4U", kid: "k1"),
     ]
+
+    /// Embedded ROOT public keys (Ed25519) that vouch for bundle-signing keys (SDK bug 4; docs/design/key-endorsement.md
+    /// in the NanoFlags monorepo).
+    ///
+    /// THIS LIST IS EMPTY ON PURPOSE until the owner has generated the real primary and backup root keys offline and a
+    /// release embeds them. While it is empty the endorsement check is OFF and the SDK behaves exactly as before: keys
+    /// listed by `GET /v1/keys` are trusted. With at least one root, a key fetched from `/v1/keys` is trusted only through
+    /// a valid, current, root-signed endorsement for exactly its (kid, public key) that no root-signed revocation names;
+    /// keys pinned in `VerifyOptions.publicKeys` and the embedded `officialSigningKeys` need no endorsement. Rotating a
+    /// root means a new SDK release. Never put a private key here.
+    public static let rootPublicKeys: [RootKey] = []
+
+    /// True when at least one root is embedded, i.e. the endorsement check is on by default for the official edge.
+    public static var rootKeysEmbedded: Bool { !rootPublicKeys.isEmpty }
 }
 
 /// How bundle signatures are checked before a new bundle replaces the one in use.
@@ -59,11 +73,20 @@ public struct VerifyOptions: Sendable {
     /// Refuse bundles that carry no signature (the edge's unsigned fallback). nil: true on the official
     /// edge, false elsewhere.
     public var require: Bool?
+    /// Root public keys (Ed25519) that must endorse any signing key the SDK learns from `GET /v1/keys`
+    /// (docs/design/key-endorsement.md). nil: the roots embedded in this SDK (`NanoFlags.rootPublicKeys`) for the official
+    /// edge, none for any other edge. With at least one root, a fetched key is trusted only when an endorsement for exactly
+    /// that (kid, public key) verifies against a root and is currently valid, and the kid is not revoked; keys in
+    /// `publicKeys` and the embedded production keys need no endorsement. An empty list (the default while the SDK embeds
+    /// no roots) keeps the earlier behaviour: fetched keys are trusted. Use it for a self-hosted edge whose keys you endorse
+    /// with your own roots; never derive it from anything the edge sends.
+    public var endorsementRoots: [RootKey]?
 
-    public init(publicKeys: [SigningKey]? = nil, fetchKeys: Bool = false, require: Bool? = nil) {
+    public init(publicKeys: [SigningKey]? = nil, fetchKeys: Bool = false, require: Bool? = nil, endorsementRoots: [RootKey]? = nil) {
         self.publicKeys = publicKeys
         self.fetchKeys = fetchKeys
         self.require = require
+        self.endorsementRoots = endorsementRoots
     }
 }
 
@@ -104,6 +127,8 @@ struct SignatureInfo: Sendable, Equatable {
 struct ImportedKey: Sendable {
     let kid: String?
     let raw: Data
+    /// Set on keys trusted through endorsements (key endorsement, docs/design/key-endorsement.md): when they are valid.
+    var windows: [EndorsementWindow]? = nil
 }
 
 func base64URLDecode(_ input: String) -> Data? {
@@ -237,26 +262,35 @@ actor KeyRing {
     let base: [ImportedKey]
     let require: Bool
     let refetch: Bool
+    let endorsement: EndorsementState?
     private var fetched: [ImportedKey] = []
     private var fetchedAt: Date?
+    private var revalidatedAt: Date?
     private var fetching: Task<[ImportedKey], Error>?
     private let fetchKeys: @Sendable () async throws -> [ImportedKey]
     static let refetchInterval: TimeInterval = 60
 
-    init(base: [ImportedKey], require: Bool, refetch: Bool, fetchKeys: @escaping @Sendable () async throws -> [ImportedKey]) {
+    init(base: [ImportedKey], require: Bool, refetch: Bool, endorsement: EndorsementState? = nil, fetchKeys: @escaping @Sendable () async throws -> [ImportedKey]) {
         self.base = base
         self.require = require
         self.refetch = refetch
+        self.endorsement = endorsement
         self.fetchKeys = fetchKeys
     }
 
-    /// Keys to verify a signature by `kid` with. With `refetch`, a key id none of the known keys has
-    /// (rotation) loads `/v1/keys` once — again at most once a minute.
-    func keys(for kid: String?) async throws -> [ImportedKey] {
-        if !refetch { return base }
-        let known = base + fetched
-        if !known.isEmpty && (kid == nil || known.contains { $0.kid == kid }) { return known }
-        if let at = fetchedAt, Date().timeIntervalSince(at) < KeyRing.refetchInterval { return known }
+    private var endorsing: Bool { endorsement?.endorsing ?? false }
+
+    /// A fetched key is usable when it is not endorsement-checked (checking off), or an endorsement window holds `now` and
+    /// its kid is not revoked. Evaluated at every use.
+    private func usable(_ k: ImportedKey) -> Bool {
+        guard let e = endorsement, e.endorsing else { return true }
+        guard let windows = k.windows else { return false }
+        if let kid = k.kid, e.isRevoked(kid) { return false }
+        let now = Int(Date().timeIntervalSince1970)
+        return windows.contains { inWindow($0, now: now) }
+    }
+
+    private func reload() async throws {
         let task: Task<[ImportedKey], Error>
         if let f = fetching {
             task = f
@@ -272,12 +306,32 @@ actor KeyRing {
             fetchedAt = Date()
         } catch {
             fetching = nil
+            throw error
+        }
+    }
+
+    /// Keys to verify a signature by `kid` with. With `refetch`, a key id none of the known keys has
+    /// (rotation) loads `/v1/keys` once — again at most once a minute.
+    func keys(for kid: String?) async throws -> [ImportedKey] {
+        if !refetch { return base }
+        let known = base + fetched.filter(usable)
+        if endorsing, !fetched.isEmpty, let at = fetchedAt, Date().timeIntervalSince(at) > keysRevalidateInterval,
+           revalidatedAt.map({ Date().timeIntervalSince($0) > KeyRing.refetchInterval }) ?? true {
+            // Learn newer revocations without making this verification wait for the network; a failure is retried after a minute.
+            revalidatedAt = Date()
+            Task { [weak self] in try? await self?.reload() }
+        }
+        if !known.isEmpty && (kid == nil || known.contains { $0.kid == kid }) { return known }
+        if let at = fetchedAt, Date().timeIntervalSince(at) < KeyRing.refetchInterval { return known }
+        do {
+            try await reload()
+        } catch {
             // Without any key the bundle cannot be checked (the next bundle tries again). With the embedded
             // keys the failed reload counts as this minute's reload, so a bad key id cannot make every poll
             // ask for keys.
             if base.isEmpty { throw error }
             fetchedAt = Date()
         }
-        return base + fetched
+        return base + fetched.filter(usable)
     }
 }
