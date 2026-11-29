@@ -137,7 +137,7 @@ public final class NanoFlagsClient: @unchecked Sendable {
 
         let isOfficialEdge = base == NanoFlags.officialEdgeURL.absoluteString
         // Roots: `verify.endorsementRoots`, else the roots embedded in this SDK for the official edge, else none (= the
-        // earlier behaviour: fetched keys are trusted; also the case while the SDK embeds no roots).
+        // earlier behaviour: fetched keys are trusted).
         let endorsementRoots: [RootKey]
         if case .enabled(let o) = options.verify, let given = o.endorsementRoots {
             endorsementRoots = given

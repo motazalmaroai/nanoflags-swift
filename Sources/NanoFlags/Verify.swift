@@ -40,13 +40,14 @@ extension NanoFlags {
     /// Embedded ROOT public keys (Ed25519) that vouch for bundle-signing keys (SDK bug 4; docs/design/key-endorsement.md
     /// in the NanoFlags monorepo).
     ///
-    /// THIS LIST IS EMPTY ON PURPOSE until the owner has generated the real primary and backup root keys offline and a
-    /// release embeds them. While it is empty the endorsement check is OFF and the SDK behaves exactly as before: keys
-    /// listed by `GET /v1/keys` are trusted. With at least one root, a key fetched from `/v1/keys` is trusted only through
+    /// The real primary and backup roots are embedded, so the endorsement check is ON for the official edge: a key fetched from `/v1/keys` is trusted only through
     /// a valid, current, root-signed endorsement for exactly its (kid, public key) that no root-signed revocation names;
     /// keys pinned in `VerifyOptions.publicKeys` and the embedded `officialSigningKeys` need no endorsement. Rotating a
     /// root means a new SDK release. Never put a private key here.
-    public static let rootPublicKeys: [RootKey] = []
+    public static let rootPublicKeys: [RootKey] = [
+        RootKey(id: "primary", x: "2jtTNnUyjrrS52Q5vpwuGsehWMJivIm9cG0qjKlXDCU"),
+        RootKey(id: "backup", x: "3bsw7jg15wNm8tSxayC0vpqPlDkB3fc6lpKp4JUsjTo"),
+    ]
 
     /// True when at least one root is embedded, i.e. the endorsement check is on by default for the official edge.
     public static var rootKeysEmbedded: Bool { !rootPublicKeys.isEmpty }
@@ -77,8 +78,8 @@ public struct VerifyOptions: Sendable {
     /// (docs/design/key-endorsement.md). nil: the roots embedded in this SDK (`NanoFlags.rootPublicKeys`) for the official
     /// edge, none for any other edge. With at least one root, a fetched key is trusted only when an endorsement for exactly
     /// that (kid, public key) verifies against a root and is currently valid, and the kid is not revoked; keys in
-    /// `publicKeys` and the embedded production keys need no endorsement. An empty list (the default while the SDK embeds
-    /// no roots) keeps the earlier behaviour: fetched keys are trusted. Use it for a self-hosted edge whose keys you endorse
+    /// `publicKeys` and the embedded production keys need no endorsement. An empty list switches the check
+    /// off (the earlier behaviour: fetched keys are trusted). Use it for a self-hosted edge whose keys you endorse
     /// with your own roots; never derive it from anything the edge sends.
     public var endorsementRoots: [RootKey]?
 

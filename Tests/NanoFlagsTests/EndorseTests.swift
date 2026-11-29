@@ -34,11 +34,11 @@ final class EndorseTests: XCTestCase {
         importRoots(try ids.map { RootKey(id: $0, x: try XCTUnwrap(v.field("roots").field($0).stringValue)) })
     }
 
-    func testTheEmbeddedRootsAreEmptyUntilTheOwnerGeneratesTheRealOnesAndAReleaseEmbedsThem() {
-        // If this fails because roots were embedded: that is the intended change. Update this test and make sure the edge
-        // serves endorsements for the keys it signs with (docs/design/key-endorsement.md).
-        XCTAssertTrue(NanoFlags.rootPublicKeys.isEmpty)
-        XCTAssertFalse(NanoFlags.rootKeysEmbedded)
+    func testTheEmbeddedRootsAreTheRealPrimaryAndBackup() {
+        // Public keys only. Rotating a root means a new SDK release and an update of this test.
+        XCTAssertEqual(NanoFlags.rootPublicKeys.map(\.id), ["primary", "backup"])
+        XCTAssertEqual(NanoFlags.rootPublicKeys.map(\.x), ["2jtTNnUyjrrS52Q5vpwuGsehWMJivIm9cG0qjKlXDCU", "3bsw7jg15wNm8tSxayC0vpqPlDkB3fc6lpKp4JUsjTo"])
+        XCTAssertTrue(NanoFlags.rootKeysEmbedded)
     }
 
     func testVectorFileIsTheExpectedOne() throws {

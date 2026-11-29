@@ -1,15 +1,11 @@
 # Changelog
 
-## Unreleased
+## 0.3.0 — 2026-11-29
 
-- Key endorsement (SDK bug 4), a port of the JS SDK check (`docs/design/key-endorsement.md`). New: `VerifyOptions.endorsementRoots`,
-  `RootKey`, and the constants `NanoFlags.rootPublicKeys` / `NanoFlags.rootKeysEmbedded`. **Inactive: the embedded root list is
-  empty**, so the check is OFF and behaviour is unchanged. With at least one root (the option, or embedded roots on the official
-  edge) a signing key fetched from `/v1/keys` is trusted only through a valid, current, root-signed endorsement for exactly its
-  (kid, public key) that no root-signed revocation (highest sequence seen, persisted with the stored bundle) names; pinned and
-  embedded official keys need no endorsement. A bundle signed by an untrusted key takes the existing bad-signature path (the
-  configuration in use stays, the client turns stale, the rollback floor is untouched). Verified against the shared
-  cross-language test vectors.
+- Key endorsement: this release embeds the NanoFlags root public keys, so signing keys fetched from `/v1/keys` are trusted only
+  with a valid endorsement. The signing key in use today is built in and is unaffected.
+  `NanoFlags.rootPublicKeys` lists the primary and backup roots and `NanoFlags.rootKeysEmbedded` is `true`;
+  `VerifyOptions.endorsementRoots` lets a self-hosted edge use its own roots. Pinned keys need no endorsement.
 - Verification hardening, no API change.
 - The wait of a shadow bundle for the first verified live configuration also ends when its task is cancelled, and a
   shadow bundle skipped because no live configuration was verified yet no longer delays the next attempt (it is
